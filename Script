@@ -1,0 +1,406 @@
+##############################################################################
+#Projeto de Matemática - Ceará Cientifico 2025
+#CEJA de Iguatu/CE
+#Alunos: Francisca Andreina Rodrigues Silva e Felipe Victor de Souza Lima
+#Professor Orientador: Joaquim de Souza Campos
+#Título: Previsões Climática para Iguatu(CE): Uma Análise Matemática com séries
+#Temporais, Umidade e ONI 
+#Atualizado em: 12 de agosto de 2025
+##############################################################################
+
+
+# --- Pacotes necessários ---
+library(readr)
+library(dplyr)
+library(lubridate)
+library(forecast)
+library(ggplot2)
+library(tidyverse)
+library(reshape2)
+library(knitr)
+library(kableExtra)
+library(stats)
+library(Metrics)
+library(plotly)
+library(tidyr)
+library(lmtest)
+
+# --- 1. Carregar dados ---
+dados <- read.csv("C:/Users/Joaquim/OneDrive/Área de Trabalho/dados_iguatu_2.csv", sep = ";", dec = ",")
+dados$Data.Medicao <- dmy(dados$Data.Medicao)
+
+# --- 2. Agregar dados anuais ---
+dados_anuais <- dados %>%
+  mutate(ano = year(Data.Medicao)) %>%
+  filter(!is.na(ano)) %>%
+  group_by(ano) %>%
+  summarise(
+    temp_media_anual = mean(TEMPERATURA.MEDIA..DIARIA..AUT...C., na.rm = TRUE),
+    umidade_relativa_anual = mean(UMIDADE.RELATIVA.DO.AR..MEDIA.DIARIA..AUT...., na.rm = TRUE)
+  ) %>%
+  filter(ano >= 2007 & ano <= 2025)
+
+# --- 3. Dados ONI (Oceanic Niño Index) ---
+oni_data <- data.frame(
+  ano = 2007:2025,
+  oni = c(-0.6, -0.7, 0.3, -0.4, -0.8, -0.06, -0.3, 0.1, 1.4, 0.3, -0.2, -0.07, 0.4, -0.3, -0.7, -0.9, 0.8, 0.3, -0.4)
+)
+
+# --- 4. Juntar ONI com dados anuais e classificar evento climático ---
+dados_anuais <- dados_anuais %>%
+  left_join(oni_data, by = "ano") %>%
+  mutate(
+    evento_climatico = case_when(
+      oni >= 0.5 ~ "El Niño",
+      oni <= -0.5 ~ "La Niña",
+      TRUE ~ "Neutro"
+    ),
+    tipo = "Real"
+  )
+
+# --- 5. Comparação dos Modelos ARIMAX ---
+
+ts_temp <- ts(dados_anuais$temp_media_anual, start = min(dados_anuais$ano), frequency = 1)
+xreg <- cbind(umidade = dados_anuais$umidade_relativa_anual, oni = dados_anuais$oni)
+
+# Modelo ARIMAX(0,0,0)
+modelo_000 <- Arima(ts_temp, order = c(0, 0, 0), xreg = xreg)
+cat("=== ARIMAX(0,0,0) ===\n")
+print(summary(modelo_000))
+print(coeftest(modelo_000))
+
+# Modelo ARIMAX(1,0,0)
+modelo_100 <- Arima(ts_temp, order = c(1, 0, 0), xreg = xreg)
+cat("\n=== ARIMAX(1,0,0) ===\n")
+print(summary(modelo_100))
+print(coeftest(modelo_100))
+
+# Modelo ARIMAX(0,0,1)
+modelo_001 <- Arima(ts_temp, order = c(0, 0, 1), xreg = xreg)
+cat("\n=== ARIMAX(0,0,1) ===\n")
+print(summary(modelo_001))
+print(coeftest(modelo_001))
+
+# Modelo ARIMAX(0,1,0) com drift (tendência)
+modelo_010_drift <- Arima(ts_temp, order = c(0,1,0), xreg = xreg, include.drift = TRUE)
+cat("\n=== ARIMAX(0,1,0) com drift ===\n")
+print(summary(modelo_010_drift))
+print(coeftest(modelo_010_drift))
+
+
+cat("\nObservação: termos autoregressivo e de média móvel mostraram-se pouco significativos (p > 0.9).\nModelo ARIMAX(0,0,0) foi selecionado por ser mais parcimonioso com melhor AIC/BIC.\n")
+
+# --- 6. Separar dados para ajuste (até 2023) e validação (2024) ---
+dados_ajuste <- dados_anuais %>% filter(ano <= 2023)
+dados_validacao <- dados_anuais %>% filter(ano == 2024)
+
+ts_ajuste <- ts(dados_ajuste$temp_media_anual, start = min(dados_ajuste$ano), frequency = 1)
+xreg_ajuste <- cbind(
+  umidade = dados_ajuste$umidade_relativa_anual,
+  oni = dados_ajuste$oni
+)
+xreg_validacao <- cbind(
+  umidade = dados_validacao$umidade_relativa_anual,
+  oni = dados_validacao$oni
+)
+
+# Ajustar modelo ARIMAX com dados de ajuste
+modelo_arimax_validado <- auto.arima(ts_ajuste, xreg = xreg_ajuste)
+cat("\n=== Modelo ARIMAX ajustado para dados até 2023 ===\n")
+print(summary(modelo_arimax_validado))
+
+# --- 7. Previsão para validação (2024) ---
+prev_validacao <- forecast(modelo_arimax_validado, xreg = xreg_validacao, h = 1)
+valores_previstos <- as.numeric(prev_validacao$mean)
+valores_reais <- dados_validacao$temp_media_anual
+
+# --- 8. Avaliação da previsão ---
+mae_val <- mae(valores_reais, valores_previstos)
+rmse_val <- rmse(valores_reais, valores_previstos)
+cat("\nValidação (2024) - MAE:", round(mae_val, 3), "| RMSE:", round(rmse_val, 3), "\n")
+
+df_val <- data.frame(
+  Ano = dados_validacao$ano,
+  Real = valores_reais,
+  Previsto = valores_previstos,
+  Erro = round(valores_previstos - valores_reais, 2)
+)
+print(df_val)
+
+# --- 9. Gráfico validação ---
+df_val_plot <- df_val %>%
+  pivot_longer(cols = c("Real", "Previsto"), names_to = "Tipo", values_to = "Temperatura")
+
+ggplot(df_val_plot, aes(x = factor(Ano), y = Temperatura, fill = Tipo)) +
+  geom_col(position = "dodge") +
+  geom_text(aes(label = round(Temperatura, 2)), position = position_dodge(0.9), vjust = -0.3, size = 4) +
+  scale_fill_manual(values = c("Real" = "black", "Previsto" = "tomato")) +
+  labs(title = "Validação do Modelo ARIMAX: 2024",
+       subtitle = "Comparação entre Temperaturas Reais e Previstas",
+       x = "Ano", y = "Temperatura Média (°C)", fill = "Tipo") +
+  theme_minimal()
+
+# --- 10. Ajuste completo para projeção futura (até 2025) ---
+ts_temp <- ts(dados_anuais$temp_media_anual, start = min(dados_anuais$ano), frequency = 1)
+xreg <- cbind(umidade = dados_anuais$umidade_relativa_anual, oni = dados_anuais$oni)
+
+modelo_arimax <- auto.arima(ts_temp, xreg = xreg)
+cat("\n=== Modelo ARIMAX completo (até 2025) ===\n")
+print(summary(modelo_arimax))
+
+# --- 11. Métricas do modelo completo ---
+pred <- fitted(modelo_arimax)
+real <- ts_temp
+cat("RMSE Completo:", rmse(real, pred), "| MAE Completo:", mae(real, pred), "\n")
+
+# --- 12. Projeção futura para 2026 a 2040 ---
+anos_futuros <- 2026:2040
+h <- length(anos_futuros)
+set.seed(123)
+
+umidade_futura <- pmin(pmax(rnorm(h, mean = mean(dados_anuais$umidade_relativa_anual),
+                                  sd = sd(dados_anuais$umidade_relativa_anual)), 0), 100)
+oni_futuro <- rnorm(h, mean = mean(dados_anuais$oni), sd = sd(dados_anuais$oni))
+xreg_futuro <- cbind(umidade = umidade_futura, oni = oni_futuro)
+
+previsao <- forecast(modelo_arimax, xreg = xreg_futuro, h = h)
+
+previsao_final <- data.frame(
+  ano = anos_futuros,
+  temp_media_anual = as.numeric(previsao$mean),
+  oni = oni_futuro,
+  tipo = "Previsto"
+) %>%
+  mutate(evento_climatico = case_when(
+    oni >= 0.5 ~ "El Niño",
+    oni <= -0.5 ~ "La Niña",
+    TRUE ~ "Neutro"
+  ))
+
+# --- 13. Dados completos (reais + previstos) ---
+dados_completos <- bind_rows(
+  dados_anuais %>% select(ano, temp_media_anual, tipo, evento_climatico, oni),
+  previsao_final
+)
+
+# --- 14. Gráficos ---
+
+# Temperatura por evento climático (dados reais)
+ggplot(dados_anuais, aes(x = ano, y = temp_media_anual, fill = evento_climatico)) +
+  geom_col() +
+  scale_fill_manual(values = c("El Niño" = "red", "La Niña" = "blue", "Neutro" = "gray")) +
+  labs(title = "Temperatura Média Anual em Iguatu (CE) por Evento Climático",
+       x = "Ano", y = "Temperatura Média (°C)", fill = "Evento Climático") +
+  theme_minimal()
+
+# ONI ao longo dos anos
+ggplot(oni_data, aes(x = ano, y = oni)) +
+  geom_line(size = 1, color = "darkgreen") +
+  geom_hline(yintercept = c(0.5, -0.5), linetype = "dashed", color = "red") +
+  geom_ribbon(aes(ymin = -0.5, ymax = 0.5), fill = "gray", alpha = 0.2) +
+  labs(title = "Oceanic Niño Index (ONI) - 2007 a 2025", x = "Ano", y = "ONI") +
+  theme_minimal()
+
+# Dados reais e previsão ARIMAX
+ggplot(dados_completos, aes(x = ano, y = temp_media_anual, color = tipo)) +
+  geom_line(size = 1) +
+  geom_point(size = 2) +
+  scale_color_manual(values = c("Real" = "black", "Previsto" = "red")) +
+  labs(title = "Temperatura Média Anual em Iguatu (CE) - Real e Previsão ARIMAX",
+       x = "Ano", y = "Temperatura Média (°C)", color = "Tipo") +
+  theme_minimal()
+
+# Temperatura com influência do ONI (tamanho dos pontos)
+ggplot(dados_completos, aes(x = ano, y = temp_media_anual, color = tipo)) +
+  geom_line(size = 1) +
+  geom_point(aes(size = abs(oni)), alpha = 0.7) +
+  scale_color_manual(values = c("Real" = "black", "Previsto" = "red")) +
+  labs(title = "Temperatura Média Anual com Influência do ONI",
+       subtitle = "Tamanho dos pontos indica intensidade do ONI",
+       x = "Ano", y = "Temperatura Média (°C)", color = "Tipo", size = "|ONI|") +
+  theme_minimal()
+
+# Relação ONI simulado vs Temperatura prevista (futuro)
+ggplot(previsao_final, aes(x = oni, y = temp_media_anual)) +
+  geom_point(size = 3, color = "purple") +
+  geom_smooth(method = "lm", se = FALSE, color = "darkblue", linetype = "dashed") +
+  labs(title = "Relação entre ONI Simulado e Temperatura Prevista (Futuro)",
+       x = "ONI Simulado", y = "Temperatura Média Prevista (°C)") +
+  theme_minimal()
+
+# Diagnóstico do modelo ARIMAX
+checkresiduals(modelo_arimax)
+
+# Temperatura por década
+dados_completos <- dados_completos %>%
+  mutate(decada = (ano %/% 10) * 10)
+
+medias_decada <- dados_completos %>%
+  group_by(decada, tipo) %>%
+  summarise(temp_media_decada = mean(temp_media_anual, na.rm = TRUE), .groups = "drop")
+
+ggplot(medias_decada, aes(x = decada, y = temp_media_decada, color = tipo)) +
+  geom_line(size = 1) +
+  geom_point(size = 3) +
+  labs(title = "Temperatura Média por Década", x = "Década", y = "Temperatura Média (°C)") +
+  theme_minimal()
+
+# Temperatura por evento climático (facetas)
+ggplot(dados_completos, aes(x = ano, y = temp_media_anual)) +
+  geom_line(size = 1, color = "darkred") +
+  geom_point(size = 2) +
+  facet_wrap(~ evento_climatico) +
+  labs(title = "Temperatura Média Anual Separada por Evento Climático",
+       x = "Ano", y = "Temperatura Média (°C)") +
+  theme_minimal()
+
+
+# Mapa de calor: ONI e Temperatura Média Anual
+dados_melt <- melt(dados_anuais[, c("ano", "temp_media_anual", "oni")], id.vars = "ano")
+ggplot(dados_melt, aes(x = ano, y = variable, fill = value)) +
+  geom_tile() +
+  scale_fill_gradient2(low = "blue", mid = "white", high = "red", midpoint = 0) +
+  labs(title = "Mapa de Calor - ONI e Temperatura Média Anual",
+       x = "Ano", y = "", fill = "Valor") +
+  theme_minimal()
+
+# Boxplot temperatura por evento climático
+ggplot(dados_anuais, aes(x = evento_climatico, y = temp_media_anual, fill = evento_climatico)) +
+  geom_boxplot() +
+  labs(title = "Boxplot: Temperatura Média por Evento Climático (2007–2025)",
+       x = "Evento Climático", y = "Temperatura Média (°C)") +
+  theme_minimal()
+
+# Relação ONI e temperatura (2007–2025)
+ggplot(dados_anuais, aes(x = oni, y = temp_media_anual)) +
+  geom_point() +
+  geom_smooth(method = "lm") +
+  labs(title = "Relação entre ONI e Temperatura Média (2007–2025)",
+       x = "ONI", y = "Temperatura Média (°C)") +
+  theme_minimal()
+
+
+# Relação umidade e temperatura
+ggplot(dados_anuais, aes(x = umidade_relativa_anual, y = temp_media_anual)) +
+  geom_point() +
+  geom_smooth(method = "lm") +
+  labs(title = "Relação entre Umidade Relativa e Temperatura Média Anual",
+       x = "Umidade Relativa (%)", y = "Temperatura Média (°C)") +
+  theme_minimal()
+
+# --- 15. Tabela formatada de médias anuais ---
+tabela_medias_anuais <- dados_anuais %>%
+  select(Ano = ano,
+         `Temperatura Média (°C)` = temp_media_anual,
+         `Umidade Relativa Média (%)` = umidade_relativa_anual,
+         `Evento Climático` = evento_climatico,
+         ONI = oni)
+
+tabela_medias_anuais %>%
+  kable(format = "markdown", digits = 2, align = "c") %>%
+  kable_styling(full_width = FALSE, position = "center")
+
+# --- 16. Visualização Forecast com intervalos de confiança ---
+autoplot(previsao) +
+  labs(title = "Previsão da Temperatura Média Anual com Intervalos de Confiança",
+       x = "Ano", y = "Temperatura Média (°C)") +
+  theme_minimal()
+
+# --- 17. Gráfico de barras da projeção com cores por intensidade do ONI ---
+ggplot(previsao_final, aes(x = ano, y = temp_media_anual, fill = oni)) +
+  geom_col() +
+  scale_fill_gradient2(low = "blue", mid = "white", high = "red", midpoint = 0) +
+  labs(
+    title = "Temperatura Projetada (2026–2040) com Intensidade do ONI",
+    x = "Ano", y = "Temperatura Média (°C)", fill = "ONI"
+  ) +
+  theme_minimal()
+
+# --- 18. Gráfico de linha com faixa sombreada (ribbon) para comparar real e previsto ---
+ggplot(dados_completos, aes(x = ano, y = temp_media_anual, color = tipo)) +
+  geom_line(size = 1) +
+  geom_ribbon(
+    data = previsao_final,
+    aes(x = ano,
+        ymin = temp_media_anual - 0.5,
+        ymax = temp_media_anual + 0.5),
+    fill = "red", alpha = 0.2, inherit.aes = FALSE
+  ) +
+  scale_color_manual(values = c("Real" = "black", "Previsto" = "red")) +
+  labs(
+    title = "Projeção da Temperatura com Faixa de Incerteza Estimada",
+    subtitle = "Faixa de ±0.5 °C adicionada às previsões futuras",
+    x = "Ano", y = "Temperatura Média (°C)", color = "Tipo"
+  ) +
+  theme_minimal()
+
+# --- 19. Gráfico 3D interativo com plotly (ONI, Umidade e Temperatura prevista) ---
+plot_ly(previsao_final, 
+        x = ~oni, 
+        y = ~umidade_futura, 
+        z = ~temp_media_anual,
+        type = "scatter3d", 
+        mode = "markers",
+        marker = list(size = 5, color = ~temp_media_anual, colorscale = "RdBu")) %>%
+  layout(title = "Projeções Futuras em 3D: ONI x Umidade x Temperatura")
+            
+
+
+
+########### Cálculo da média anual da umidade relativa do ar de Iguatu ######
+library(dplyr)
+library(lubridate)
+library(ggplot2)
+
+# Carregar dados
+dados <- read.csv("C:/Users/Joaquim/OneDrive/Área de Trabalho/dados_iguatu_2.csv", sep = ";", dec = ",")
+
+# Converter coluna de data
+dados$Data.Medicao <- lubridate::dmy(dados$Data.Medicao)
+
+# Calcular média anual da umidade
+media_umidade_anual <- dados %>%
+  mutate(ano = lubridate::year(Data.Medicao)) %>%
+  group_by(ano) %>%
+  summarise(media_umidade = mean(UMIDADE.RELATIVA.DO.AR..MEDIA.DIARIA..AUT...., na.rm = TRUE)) %>%
+  arrange(ano)
+
+# Plotar gráfico de linhas
+ggplot(media_umidade_anual, aes(x = ano, y = media_umidade)) +
+  geom_line(color = "blue", size = 1.2) +
+  geom_point(color = "darkblue", size = 2) +
+  labs(title = "Média Anual da Umidade Relativa do Ar",
+       x = "Ano",
+       y = "Umidade Relativa Média (%)") +
+  theme_minimal()
+
+
+# Calcular média anual da umidade relativa do ar
+media_umidade_anual <- dados %>%
+  mutate(ano = year(Data.Medicao)) %>%
+  group_by(ano) %>%
+  summarise(media_umidade = mean(UMIDADE.RELATIVA.DO.AR..MEDIA.DIARIA..AUT...., na.rm = TRUE)) %>%
+  arrange(ano)
+
+print(media_umidade_anual)
+
+##### Gráfico de Linhas da temperatura diária ####
+# Pacotes necessários
+library(readr)
+library(dplyr)
+library(lubridate)
+library(ggplot2)
+
+# 1. Carregar os dados (ajuste o caminho e separador se necessário)
+dados <- read.csv("C:/Users/Joaquim/OneDrive/Área de Trabalho/dados_iguatu_2.csv", sep = ";", dec = ",")
+
+# 2. Converter coluna de data para formato Date
+dados$Data.Medicao <- dmy(dados$Data.Medicao)  # Ajuste o nome da coluna se for diferente
+
+# 3. Plotar gráfico de linha da temperatura diária
+ggplot(dados, aes(x = Data.Medicao, y = TEMPERATURA.MEDIA..DIARIA..AUT...C.)) +  # ajuste nome da coluna
+  geom_line(color = "steelblue") +
+  labs(title = "Temperatura Média Diária em Iguatu (CE)",
+       x = "Data",
+       y = "Temperatura Média (°C)") +
+  theme_minimal()
